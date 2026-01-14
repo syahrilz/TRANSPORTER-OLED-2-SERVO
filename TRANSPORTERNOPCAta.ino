@@ -1,0 +1,1974 @@
+#include <Ps3Controller.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SH110X.h>
+#include <EEPROM.h>
+#include "var.h"
+
+//PIN MOTOR motor
+#define M1A 32
+#define M1B 33
+#define M2A 26
+#define M2B 27
+#define M3A 17
+#define M3B 16
+#define M4A 18
+#define M4B 19
+#define M5A 14
+#define M5B 12
+
+#define CH_M1A 0
+#define CH_M1B 1
+#define CH_M2A 2
+#define CH_M2B 3
+#define CH_M3A 4
+#define CH_M3B 5
+#define CH_M4A 6
+#define CH_M4B 7
+#define CH_M5A 8
+#define CH_M5B 9
+
+// Pin servo
+#define SERVO1_PIN 5
+#define SERVO2_PIN 25
+#define CH_SERVO1 10
+#define CH_SERVO2 11
+
+#define SERVO_FREQ 50
+#define SERVO_RESOLUTION 12
+#define DUTY_MIN_ANGLE 205   // 0° = 5% duty cycle (1ms / 20ms)
+#define DUTY_MAX_ANGLE 410   // 180° = 10% duty cycle (2ms / 20ms)
+
+//Encoder pins
+#define encA_M1 36
+#define encB_M1 35
+
+// ✅ UBAH:   Tambah Mode 5
+#define ADDR_POSITION_TARGETS_MODE1 300  // Mode 1: 3 target (3x4 bytes = 12 bytes)
+#define ADDR_POSITION_TARGETS_MODE2 312  // Mode 2: 3 target (3x4 bytes = 12 bytes)
+#define ADDR_POSITION_TARGETS_MODE3 324  // Mode 3: 3 target (3x4 bytes = 12 bytes)
+#define ADDR_POSITION_TARGETS_MODE4 336  // Mode 4: 3 target (3x4 bytes = 12 bytes)
+#define ADDR_POSITION_TARGETS_MODE5 348  // ✅ TAMBAH: Mode 5: 3 target (3x4 bytes = 12 bytes)
+#define ADDR_POSITION_BUTTONS_MODE1 360  // ✅ UBAH: Mode 1: 3 button (3x1 bytes = 3 bytes)
+#define ADDR_POSITION_BUTTONS_MODE2 363  // ✅ UBAH: Mode 2: 3 button (3x1 bytes = 3 bytes)
+#define ADDR_POSITION_BUTTONS_MODE3 366  // ✅ UBAH:   Mode 3: 3 button (3x1 bytes = 3 bytes)
+#define ADDR_POSITION_BUTTONS_MODE4 369  // ✅ UBAH: Mode 4: 3 button (3x1 bytes = 3 bytes)
+#define ADDR_POSITION_BUTTONS_MODE5 372  // ✅ TAMBAH: Mode 5: 3 button (3x1 bytes = 3 bytes)
+
+// ✅ UBAH: Position control arrays untuk 5 mode
+long positionTargets[5][3] = { { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 } };     // [mode][target]
+uint8_t positionButtons[5][3] = { { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 } };  // [mode][target]
+
+// ✅ UBAH: Position control states untuk 5 mode
+bool positionButtonStates[5][3] = { { false, false, false }, { false, false, false }, { false, false, false }, { false, false, false }, { false, false, false } };
+unsigned long positionLastTrigger[5][3] = { { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 } };
+
+int currentPositionMode = 0;  // 0-4 untuk mode 1-5
+bool modeChangeDebounce = false;
+unsigned long lastModeChange = 0;
+
+//  Encoder variables
+portMUX_TYPE encoderMux = portMUX_INITIALIZER_UNLOCKED;
+volatile long currentPosition = 0;
+volatile int lastEncoderStateA = 0;
+long targetPosition = 0;
+int encoderMotorSpeed = 1023;  // Kecepatan motor encoder (0-255)
+
+//  5 Mode Position Control
+unsigned long lastModeChangeTime = 0;
+
+bool manualPositionMode = false;     // Mode untuk set target manual
+bool positionControlActive = false;  // Apakah position control sedang aktif
+
+// PARAMETER MOTOR
+#define FREQ_MOTOR 10000
+#define RESOLUTION_MOTOR 10
+
+// ---- OLED SETUP ----
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET -1
+#define SCREEN_ADDRESS 0x3C
+#define WHITE 1
+
+// ---- EEPROM ADDRESSES ----
+#define ADDR_SERVO_OPEN 16
+#define ADDR_SERVO_CLOSE 32
+#define ADDR_SERVO_OPEN2 48
+#define ADDR_LAMBDA 64
+#define ADDR_LENGTH_ALPHA 68
+#define ADDR_BUTTON_MAPPING 72
+
+//pinmotor
+const int pinMotor[] = { M1A, M1B, M2A, M2B, M3A, M3B, M4A, M4B, M5A, M5B };
+
+// Struct untuk button mapping servo dengan 2 button per servo
+struct ServoButtonMapping {
+  uint8_t buttonType1;
+  uint8_t buttonType2;
+  bool state1;
+  bool state2;
+  bool lastButtonState1;
+  bool lastButtonState2;
+  unsigned long lastToggleTime1;
+  unsigned long lastToggleTime2;
+};
+ServoButtonMapping servoButtonMap[2];
+
+// Mode OLED
+enum OledMode {
+  OLED_INFO,
+  OLED_INFO_PWM,
+  OLED_MENU_SETTING_SERVO,
+  OLED_MENU_SETTING_LAMBDA_LENGTHALPHA,
+  OLED_MENU_BUTTON_MAPPING,
+  OLED_MENU_POSITION_CONTROL
+};
+
+// Position menu states untuk navigasi yang lebih mudah
+enum PositionMenuState {
+  MENU_POSITION_MAIN,         // Menu utama position control
+  MENU_POSITION_MODE_SELECT,  // Pilih mode 1/2/3/4/5
+  MENU_POSITION_TARGET_LIST,  // Pilih target 1/2/3 dari mode yang dipilih
+  MENU_POSITION_SET_TARGET,   // Set nilai target
+  MENU_POSITION_SET_BUTTON    // Set button trigger
+};
+PositionMenuState positionMenuState = MENU_POSITION_MAIN;
+
+// Position control menu variables
+int selectedPositionTarget = 0;  // 0-2 untuk target 1-3
+int selectedPositionMode = 0;
+bool waitingForPositionButton = false;
+OledMode oledMode = OLED_INFO;
+
+enum ServoMenuState {
+  MENU_SERVO_LIST,
+  MENU_SERVO_OCC
+};
+ServoMenuState servoMenuState = MENU_SERVO_LIST;
+
+int lambdaMenuSelected = 0;
+int selectedServoForMapping = 0;
+int selectedButtonForMapping = 0;
+bool waitingForButtonPress = false;
+
+// Data servo dan parameter
+int servoOpen[4] = { 90, 90};
+int servoOpen2[4] = { 45, 45};
+int servoClose[4] = { 0, 0 };
+int selectedSetting = 0;
+int editServoIndex = 0;
+int editOCCSelected = 0;
+
+float lambda = 1.0f;
+const float minLambda = 0.1f, maxLambda = 5.683f, stepLambda = 0.1f;
+
+float LengthAlpha = 0.2f;
+const float minLengthAlpha = 0.1f, maxLengthAlpha = 1.0f, stepLengthAlpha = 0.01f;
+
+int m1, m2, m3, m4;
+int lx, ly, rx, l2Value, r2Value;
+
+#define d2r(x) x *(PI / 180)
+
+bool isConnected = false;
+bool lastCross = false, lastCircle = false, lastSquare = false, lastTriangle = false;
+bool lastL1 = false, lastR1 = false, lastL2 = false, lastR2 = false;
+bool lastUp = false, lastDown = false, lastLeft = false, lastRight = false;
+bool lastSelect = false, lastStart = false, lastPs = false, lastL3 = false;
+
+//oled
+Adafruit_SH1106G display = Adafruit_SH1106G(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+
+unsigned long lastButtonPress = 0;
+const unsigned long BUTTON_DEBOUNCE = 150;
+const unsigned long AUTO_REPEAT_DELAY = 100;
+const unsigned long SERVO_DEBOUNCE = 150;
+
+// // ---- TIMER SETUP ----
+// hw_timer_t *servoTimer = NULL;
+// volatile SemaphoreHandle_t servoTimerSemaphore;
+// portMUX_TYPE timerMux = portMUX_INITIALIZER_UNLOCKED;
+
+// ============ ENCODER FUNCTIONS ============
+
+void ARDUINO_ISR_ATTR encoder_ISR() {
+  portENTER_CRITICAL_ISR(&encoderMux);
+  int currentStateA = digitalRead(encA_M1);
+  int currentStateB = digitalRead(encB_M1);
+
+  if (currentStateA != lastEncoderStateA) {
+    if (currentStateA == HIGH) {
+      if (currentStateB == LOW) {
+        currentPosition++;
+      } else {
+        currentPosition--;
+      }
+    }
+  }
+  lastEncoderStateA = currentStateA;
+  portEXIT_CRITICAL_ISR(&encoderMux);
+}
+
+void loadPositionData() {
+  Serial.println("📖 Loading position data from EEPROM...");
+
+  for (int mode = 0; mode < 5; mode++) {
+    for (int i = 0; i < 3; i++) {
+      int targetAddr = ADDR_POSITION_TARGETS_MODE1 + (mode * 12) + (i * sizeof(long));
+      int buttonAddr = ADDR_POSITION_BUTTONS_MODE1 + (mode * 3) + i;
+
+      EEPROM.get(targetAddr, positionTargets[mode][i]);
+      EEPROM.get(buttonAddr, positionButtons[mode][i]);
+
+      Serial.printf("Mode %d Target %d: %ld, Button:  %s\n",
+                    mode + 1, i + 1, positionTargets[mode][i],
+                    getButtonName(positionButtons[mode][i]).c_str());
+    }
+  }
+}
+
+void savePositionData() {
+  Serial.println("💾 Saving position data to EEPROM...");
+
+  for (int mode = 0; mode < 5; mode++) {
+    for (int i = 0; i < 3; i++) {
+      int targetAddr = ADDR_POSITION_TARGETS_MODE1 + (mode * 12) + (i * sizeof(long));
+      int buttonAddr = ADDR_POSITION_BUTTONS_MODE1 + (mode * 3) + i;
+
+      EEPROM.put(targetAddr, positionTargets[mode][i]);
+      EEPROM.put(buttonAddr, positionButtons[mode][i]);
+    }
+  }
+
+  EEPROM.commit();
+  Serial.println("✅ Position data saved!");
+}
+
+void setupEncoder() {
+  pinMode(encA_M1, INPUT_PULLUP);
+  pinMode(encB_M1, INPUT_PULLUP);
+
+  lastEncoderStateA = digitalRead(encA_M1);
+  attachInterrupt(digitalPinToInterrupt(encA_M1), encoder_ISR, CHANGE);
+
+  Serial.println("Encoder initialized");
+}
+
+void kontrolMotorWithEncoder(int pwm) {
+  pwm = constrain(pwm, -1023, 1023);
+
+  static int lastPwm = 0;
+  if (pwm != lastPwm) {
+    Serial.printf("🔧 Motor PWM:  %d (M5A=%d, M5B=%d)\n",
+                  pwm,
+                  (pwm > 0) ? pwm : 0,
+                  (pwm < 0) ? abs(pwm) : 0);
+    lastPwm = pwm;
+  }
+
+  if (pwm > 0) {
+    ledcWrite(M5A, pwm);
+    ledcWrite(M5B, 0);
+  } else if (pwm < 0) {
+    ledcWrite(M5A, 0);
+    ledcWrite(M5B, abs(pwm));
+  } else {
+    ledcWrite(M5A, 0);
+    ledcWrite(M5B, 0);
+  }
+}
+
+void moveToPosition(long target) {
+  targetPosition = target;
+  positionControlActive = true;
+  Serial.printf("Moving to position: %ld\n", target);
+}
+
+void resetEncoderPosition() {
+  portENTER_CRITICAL(&encoderMux);
+  currentPosition = 0;
+  portEXIT_CRITICAL(&encoderMux);
+  targetPosition = 0;
+  positionControlActive = false;
+  kontrolMotorWithEncoder(0);
+  Serial.println("Encoder position reset to 0");
+}
+
+long getCurrentPosition() {
+  long pos;
+  portENTER_CRITICAL(&encoderMux);
+  pos = currentPosition;
+  portEXIT_CRITICAL(&encoderMux);
+  return pos;
+}
+
+void updatePositionControl() {
+  if (!positionControlActive) return;
+
+  static unsigned long positionStartTime = 0;
+  if (positionStartTime == 0) {
+    positionStartTime = millis();
+  }
+
+  if (millis() - positionStartTime > 10000) {
+    Serial.println("⚠️ Position control TIMEOUT - stopping motor");
+    kontrolMotorWithEncoder(0);
+    positionControlActive = false;
+    positionStartTime = 0;
+    return;
+  }
+
+  long currentPos = getCurrentPosition();
+  long error = targetPosition - currentPos;
+
+  static unsigned long lastLog = 0;
+  if (millis() - lastLog >= 1000) {
+    Serial.printf("🎯 Pos:%ld->%ld Err:%ld\n", currentPos, targetPosition, error);
+    lastLog = millis();
+  }
+
+  if (abs(error) > 10) {
+    const int FIXED_PWM = 1023;
+
+    if (error > 0) {
+      kontrolMotorWithEncoder(FIXED_PWM);
+    } else {
+      kontrolMotorWithEncoder(-FIXED_PWM);
+    }
+  } else {
+    kontrolMotorWithEncoder(0);
+    positionControlActive = false;
+    positionStartTime = 0;
+    Serial.printf("✅ Reached position: %ld\n", currentPos);
+  }
+}
+
+void handlePositionControlTriggers() {
+  if (!Ps3.isConnected()) return;
+
+  if (oledMode != OLED_INFO && oledMode != OLED_INFO_PWM) {
+    return;
+  }
+
+  unsigned long now = millis();
+
+  if (Ps3.data.button.start && !lastStart) {
+    if (now - lastButtonPress >= 50) {
+      resetEncoderPosition();
+      lastButtonPress = now;
+
+      if (oledMode == OLED_INFO) drawInfo();
+      else if (oledMode == OLED_INFO_PWM) drawPwmMotor();
+    }
+  }
+  lastStart = Ps3.data.button.start;
+
+  for (int i = 0; i < 3; i++) {
+    if (positionButtons[currentPositionMode][i] != 0) {
+      bool currentState = getButtonState(positionButtons[currentPositionMode][i]);
+
+      if (currentState && !positionButtonStates[currentPositionMode][i]) {
+        if (now - positionLastTrigger[currentPositionMode][i] >= 50) {
+          Serial.printf("🚀 Mode %d Target %d: %ld\n",
+                        currentPositionMode + 1, i + 1, positionTargets[currentPositionMode][i]);
+          moveToPosition(positionTargets[currentPositionMode][i]);
+          positionLastTrigger[currentPositionMode][i] = now;
+
+          if (oledMode == OLED_INFO) drawInfo();
+          else if (oledMode == OLED_INFO_PWM) drawPwmMotor();
+        }
+      }
+      positionButtonStates[currentPositionMode][i] = currentState;
+    }
+  }
+}
+
+void drawInverseText(int16_t x, int16_t y, const char* text, uint8_t textSize = 1) {
+  int16_t x1, y1;
+  uint16_t w, h;
+  
+  // Hitung ukuran teks
+  display.setTextSize(textSize);
+  display.getTextBounds(text, x, y, &x1, &y1, &w, &h);
+  
+  // Gambar kotak putih (filled rectangle)
+  display.fillRect(x1 - 2, y1 - 1, w + 4, h + 2, WHITE);
+  
+  // Gambar teks dengan warna hitam (inverse)
+  display.setTextColor(0);  // 0 = BLACK
+  display.setCursor(x, y);
+  display.print(text);
+  
+  // Reset text color ke WHITE untuk teks lainnya
+  display.setTextColor(WHITE);
+}
+
+
+void drawPositionTargetMenu() {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(WHITE);
+
+  if (positionMenuState == MENU_POSITION_MODE_SELECT) {
+    display.setCursor(0, 0);
+    display.println("Select Mode to Set:");
+
+    for (int i = 0; i < 5; i++) {
+      char buf[16];
+      int setCount = 0;
+      for (int j = 0; j < 3; j++) {
+        if (positionButtons[i][j] != 0) setCount++;
+      }
+      sprintf(buf, "Mode %d (%d/3)", i + 1, setCount);
+      
+      if (selectedPositionMode == i) {
+        drawInverseText(5, 12 + i * 10, buf);
+      } else {
+        display.setCursor(5, 12 + i * 10);
+        display.print(buf);
+      }
+    }
+
+  } else if (positionMenuState == MENU_POSITION_TARGET_LIST) {
+    display.setCursor(0, 0);
+    display.printf("Mode %d Targets:", selectedPositionMode + 1);
+
+    for (int i = 0; i < 3; i++) {
+      long target = positionTargets[selectedPositionMode][i];
+      uint8_t btn = positionButtons[selectedPositionMode][i];
+      
+      char buf[32];
+      sprintf(buf, "T%d:%ld %s", i + 1, target, getButtonName(btn).c_str());
+      
+      if (selectedPositionTarget == i) {
+        drawInverseText(2, 18 + i * 14, buf);
+      } else {
+        display.setCursor(2, 18 + i * 14);
+        display.print(buf);
+      }
+    }
+    
+  } else if (positionMenuState == MENU_POSITION_SET_TARGET) {
+    display.setCursor(0, 0);
+    display.printf("SET MODE %d TARGET %d:", selectedPositionMode + 1, selectedPositionTarget + 1);
+
+    display.setCursor(0, 15);
+    display.println("Move motor manually");
+    display.setCursor(0, 25);
+    display.println("then press CROSS");
+
+    long currentPos = getCurrentPosition();
+    display.setTextSize(2);
+    display.setCursor(10, 40);
+    display.printf("%ld", currentPos);
+
+    display.setTextSize(1);
+  } else if (positionMenuState == MENU_POSITION_SET_BUTTON) {
+    if (waitingForPositionButton) {
+      display.clearDisplay();
+      display.drawBitmap(10, 16, _PRESSBUTTON, 111, 32, 1);
+    } else {
+      display.setCursor(0, 0);
+      display.clearDisplay();
+      display.printf("M%d T%d - Button:", selectedPositionMode + 1, selectedPositionTarget + 1);
+
+      display.setTextSize(2);
+      display.setCursor(35, 29);
+      uint8_t btn = positionButtons[selectedPositionMode][selectedPositionTarget];
+      display.print(getButtonName(btn));
+    }
+  }
+
+  display.display();
+}
+
+
+
+bool isButtonAlreadyAssigned(uint8_t buttonType, bool isForPosition = false) {
+  // Check servo mappings
+  for (int i = 0; i < 2; i++) {
+    if (servoButtonMap[i].buttonType1 == buttonType || servoButtonMap[i].buttonType2 == buttonType) {
+      return true;
+    }
+  }
+
+  // Jika untuk position control, IZINKAN penggunaan ulang button
+  if (isForPosition) {
+    return false;  // Button boleh digunakan untuk position targets
+  }
+
+  // Check position buttons hanya jika bukan untuk position assignment
+  for (int mode = 0; mode < 5; mode++) {
+    for (int i = 0; i < 3; i++) {
+      if (positionButtons[mode][i] == buttonType) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+void handlePositionTargetMenuNavigation() {
+  static unsigned long lastInput = 0;
+  static unsigned long lastDisplayUpdate = 0;
+  unsigned long now = millis();
+
+  if (positionMenuState == MENU_POSITION_MODE_SELECT) {
+    static bool lastL1Nav = false;
+    static bool lastR1Nav = false;
+    bool l1Pressed = Ps3.data.button.l1 && !lastL1Nav;
+    bool r1Pressed = Ps3.data.button.r1 && !lastR1Nav;
+    lastL1Nav = Ps3.data.button.l1;
+    lastR1Nav = Ps3.data.button.r1;
+
+    bool crossPressed = Ps3.data.button.cross && !lastCross;
+    bool circlePressed = Ps3.data.button.circle && !lastCircle;
+
+    lastCross = Ps3.data.button.cross;
+    lastCircle = Ps3.data.button.circle;
+
+    if (l1Pressed && (now - lastInput >= BUTTON_DEBOUNCE)) {
+      selectedPositionMode = (selectedPositionMode - 1 + 5) % 5;
+      drawPositionTargetMenu();
+      lastInput = now;
+    } else if (r1Pressed && (now - lastInput >= BUTTON_DEBOUNCE)) {
+      selectedPositionMode = (selectedPositionMode + 1) % 5;
+      drawPositionTargetMenu();
+      lastInput = now;
+    } else if (crossPressed && (now - lastInput >= BUTTON_DEBOUNCE)) {
+      positionMenuState = MENU_POSITION_TARGET_LIST;
+      selectedPositionTarget = 0;
+      drawPositionTargetMenu();
+      lastInput = now;
+    } else if (circlePressed && (now - lastInput >= BUTTON_DEBOUNCE)) {
+      oledMode = OLED_INFO;
+      stopMotor();
+      lastInput = now;
+    }
+
+  } else if (positionMenuState == MENU_POSITION_TARGET_LIST) {
+    static bool lastL1Nav = false;
+    static bool lastR1Nav = false;
+    bool l1Pressed = Ps3.data.button.l1 && !lastL1Nav;
+    bool r1Pressed = Ps3.data.button.r1 && !lastR1Nav;
+    lastL1Nav = Ps3.data.button.l1;
+    lastR1Nav = Ps3.data.button.r1;
+    bool crossPressed = Ps3.data.button.cross && !lastCross;
+    bool circlePressed = Ps3.data.button.circle && !lastCircle;
+
+    lastCross = Ps3.data.button.cross;
+    lastCircle = Ps3.data.button.circle;
+
+    if (l1Pressed && (now - lastInput >= BUTTON_DEBOUNCE)) {
+      selectedPositionTarget = (selectedPositionTarget - 1 + 3) % 3;
+      drawPositionTargetMenu();
+      lastInput = now;
+    } else if (r1Pressed && (now - lastInput >= BUTTON_DEBOUNCE)) {
+      selectedPositionTarget = (selectedPositionTarget + 1) % 3;
+      drawPositionTargetMenu();
+      lastInput = now;
+    } else if (crossPressed && (now - lastInput >= BUTTON_DEBOUNCE)) {
+      positionMenuState = MENU_POSITION_SET_TARGET;
+      manualPositionMode = true;
+      drawPositionTargetMenu();
+      lastInput = now;
+      lastDisplayUpdate = now;
+    } else if (circlePressed && (now - lastInput >= BUTTON_DEBOUNCE)) {
+      positionMenuState = MENU_POSITION_MODE_SELECT;
+      drawPositionTargetMenu();
+      lastInput = now;
+    }
+
+  } else if (positionMenuState == MENU_POSITION_SET_TARGET) {
+    bool crossPressed = Ps3.data.button.cross && !lastCross;
+    bool circlePressed = Ps3.data.button.circle && !lastCircle;
+
+    lastCross = Ps3.data.button.cross;
+    lastCircle = Ps3.data.button.circle;
+
+    if (crossPressed && (now - lastInput >= BUTTON_DEBOUNCE)) {
+      long currentPos = getCurrentPosition();
+      positionTargets[selectedPositionMode][selectedPositionTarget] = currentPos;
+
+      display.clearDisplay();
+      display.drawBitmap(48, 8, _saved, 32, 49, 1);
+      display.display();
+      delay(800);
+
+      Serial.printf("✅ Saved Mode %d Target %d:  %ld\n",
+                    selectedPositionMode + 1, selectedPositionTarget + 1, currentPos);
+
+      manualPositionMode = false;
+      positionMenuState = MENU_POSITION_SET_BUTTON;
+      waitingForPositionButton = false;
+      drawPositionTargetMenu();
+      lastInput = now;
+    } else if (circlePressed && (now - lastInput >= BUTTON_DEBOUNCE)) {
+      manualPositionMode = false;
+      positionMenuState = MENU_POSITION_TARGET_LIST;
+      drawPositionTargetMenu();
+      lastInput = now;
+    }
+
+    if (now - lastDisplayUpdate >= 200) {
+      drawPositionTargetMenu();
+      lastDisplayUpdate = now;
+    }
+
+  } else if (positionMenuState == MENU_POSITION_SET_BUTTON) {
+    if (waitingForPositionButton) {
+      uint8_t detectedButton = 0;
+
+      if (Ps3.data.button.l1 && !lastL1) detectedButton = 5;
+      else if (Ps3.data.button.r1 && !lastR1) detectedButton = 6;
+      else if (Ps3.data.button.cross && !lastCross) detectedButton = 1;
+      else if (Ps3.data.button.circle && !lastCircle) detectedButton = 2;
+      else if (Ps3.data.button.square && !lastSquare) detectedButton = 3;
+      else if (Ps3.data.button.triangle && !lastTriangle) detectedButton = 4;
+
+      lastL1 = Ps3.data.button.l1;
+      lastR1 = Ps3.data.button.r1;
+      lastCross = Ps3.data.button.cross;
+      lastCircle = Ps3.data.button.circle;
+      lastSquare = Ps3.data.button.square;
+      lastTriangle = Ps3.data.button.triangle;
+
+      if (detectedButton > 0) {
+        bool alreadyUsed = isButtonAlreadyAssigned(detectedButton, true);
+
+        if (alreadyUsed) {
+          display.clearDisplay();
+          display.drawBitmap(20, 6, _assigned, 89, 52, 1);
+          display.display();
+          delay(800);
+          Serial.printf("⚠️ Button %s already assigned to servo!\n", getButtonName(detectedButton).c_str());
+        } else {
+          positionButtons[selectedPositionMode][selectedPositionTarget] = detectedButton;
+
+          display.clearDisplay();
+          display.drawBitmap(46, -2, _SUCCESS, 36, 48, 1);
+          display.setTextSize(1);
+          display.setCursor(50, 46);
+          display.print(getButtonName(detectedButton));
+          display.display();
+          delay(500);
+
+          Serial.printf("✅ Assigned button %s to Mode %d Target %d (reuse allowed)\n",
+                        getButtonName(detectedButton).c_str(),
+                        selectedPositionMode + 1, selectedPositionTarget + 1);
+        }
+
+        waitingForPositionButton = false;
+        drawPositionTargetMenu();
+        delay(300);
+      }
+
+    } else {
+      bool crossPressed = Ps3.data.button.cross && !lastCross;
+      bool trianglePressed = Ps3.data.button.triangle && !lastTriangle;
+      bool circlePressed = Ps3.data.button.circle && !lastCircle;
+
+      lastCross = Ps3.data.button.cross;
+      lastTriangle = Ps3.data.button.triangle;
+      lastCircle = Ps3.data.button.circle;
+
+      if (crossPressed && (now - lastInput >= BUTTON_DEBOUNCE)) {
+        waitingForPositionButton = true;
+        drawPositionTargetMenu();
+        lastInput = now;
+        delay(300);
+      } else if (trianglePressed && (now - lastInput >= BUTTON_DEBOUNCE)) {
+        positionButtons[selectedPositionMode][selectedPositionTarget] = 0;
+
+        display.clearDisplay();
+        display.drawBitmap(23, 9, _cleared, 83, 47, 1);
+        display.display();
+        delay(800);
+
+        drawPositionTargetMenu();
+        lastInput = now;
+      } else if (circlePressed && (now - lastInput >= BUTTON_DEBOUNCE)) {
+        savePositionData();
+
+        display.clearDisplay();
+        display.drawBitmap(48, 8, _saved, 32, 49, 1);
+        display.display();
+        delay(500);
+
+        positionMenuState = MENU_POSITION_TARGET_LIST;
+        drawPositionTargetMenu();
+        lastInput = now;
+      }
+    }
+  }
+}
+
+// ============ TIMER ISR ============
+// void ARDUINO_ISR_ATTR onServoTimer() {
+//   xSemaphoreGiveFromISR(servoTimerSemaphore, NULL);
+// }
+
+// ✅ UBAH: Ganti setup servo dari PCA ke ESP32Servo
+void servoSetup() {
+  // // Allow allocation of all timers for servo
+  ledcAttachChannel(SERVO1_PIN, SERVO_FREQ, SERVO_RESOLUTION, CH_SERVO1);
+  ledcAttachChannel(SERVO2_PIN, SERVO_FREQ, SERVO_RESOLUTION, CH_SERVO2);
+  Serial.println("ESP32Servo initialized");
+}
+
+//set servo
+void setServoAngle(uint8_t servoIndex, int angle) {
+  // Batasi sudut 0-180
+  angle = constrain(angle, 0, 180);
+  
+  // Konversi sudut ke duty cycle (205-410 untuk resolusi 12-bit @ 50Hz)
+  // 205 = 5% duty (1ms), 410 = 10% duty (2ms)
+  int duty = map(angle, 0, 180, DUTY_MIN_ANGLE, DUTY_MAX_ANGLE);
+  
+  // Tulis ke channel yang sesuai
+  if (servoIndex == 0) {
+    ledcWrite(SERVO1_PIN, duty);
+  } else if (servoIndex == 1) {
+    ledcWrite(SERVO2_PIN, duty);
+  }
+  
+}
+
+String getButtonName(uint8_t buttonType) {
+  switch (buttonType) {
+    case 1: return "CROSS";
+    case 2: return "CIRCLE";
+    case 3: return "SQUARE";
+    case 4: return "TRIANGLE";
+    case 5: return "L1";
+    case 6: return "R1";
+    case 7: return "L2";
+    case 8: return "R2";
+    case 9: return "UP";
+    case 10: return "DOWN";
+    case 11: return "LEFT";
+    case 12: return "RIGHT";
+    case 13: return "L3";
+    default: return "NONE";
+  }
+}
+
+bool getButtonState(uint8_t buttonType) {
+  switch (buttonType) {
+    case 1: return Ps3.data.button.cross;
+    case 2: return Ps3.data.button.circle;
+    case 3: return Ps3.data.button.square;
+    case 4: return Ps3.data.button.triangle;
+    case 5: return Ps3.data.button.l1;
+    case 6: return Ps3.data.button.r1;
+    case 7: return (Ps3.data.analog.button.l2 > 200);
+    case 8: return (Ps3.data.analog.button.r2 > 200);
+    case 9: return Ps3.data.button.up;
+    case 10: return Ps3.data.button.down;
+    case 11: return Ps3.data.button.left;
+    case 12: return Ps3.data.button.right;
+    case 13: return Ps3.data.button.r3;
+    default: return false;
+  }
+}
+
+void handleServoToggle() {
+  if (!Ps3.isConnected() || (oledMode != OLED_INFO && oledMode != OLED_INFO_PWM)) {
+    return;
+  }
+
+  unsigned long now = millis();
+
+  // ========== SERVO 1 - LOGIKA KHUSUS ==========
+  if (servoButtonMap[0].buttonType1 != 0) {
+    bool currentButtonState = false;
+    
+    if (servoButtonMap[0].buttonType1 == 7) {
+      currentButtonState = (Ps3.data.analog.button.l2 > 250);
+    } else if (servoButtonMap[0].buttonType1 == 8) {
+      currentButtonState = (Ps3.data. analog.button.r2 > 250);
+    } else {
+      currentButtonState = getButtonState(servoButtonMap[0].buttonType1);
+    }
+
+    if (currentButtonState && !servoButtonMap[0]. lastButtonState1) {
+      if (now - servoButtonMap[0].lastToggleTime1 >= SERVO_DEBOUNCE) {
+        if (servoButtonMap[1].state1 || servoButtonMap[1].state2) {
+          servoButtonMap[0].state1 = !servoButtonMap[0].state1;
+          setServoAngle(0, servoButtonMap[0].state1 ? servoOpen[0] : servoOpen2[0]);
+          servoButtonMap[0].state2 = false;
+        } else {
+          servoButtonMap[0].state2 = ! servoButtonMap[0].state2;
+          setServoAngle(0, servoButtonMap[0].state2 ? servoOpen2[0] : servoClose[0]);
+          servoButtonMap[0].state1 = false;
+        }
+        servoButtonMap[0].lastToggleTime1 = now;
+      }
+    }
+    servoButtonMap[0].lastButtonState1 = currentButtonState;
+  }
+
+  if (servoButtonMap[0].buttonType2 != 0) {
+    bool currentButtonState2 = false;
+    
+    if (servoButtonMap[0].buttonType2 == 7) {
+      currentButtonState2 = (Ps3.data.analog.button.l2 > 250);
+    } else if (servoButtonMap[0].buttonType2 == 8) {
+      currentButtonState2 = (Ps3.data.analog.button.r2 > 250);
+    } else {
+      currentButtonState2 = getButtonState(servoButtonMap[0].buttonType2);
+    }
+
+    if (currentButtonState2 && !servoButtonMap[0].lastButtonState2) {
+      if (now - servoButtonMap[0]. lastToggleTime2 >= SERVO_DEBOUNCE) {
+        servoButtonMap[0].state2 = !servoButtonMap[0].state2;
+        setServoAngle(0, servoButtonMap[0].state2 ? servoOpen2[0] : servoClose[0]);
+        servoButtonMap[0].lastToggleTime2 = now;
+        servoButtonMap[0].state1 = false;
+      }
+    }
+    servoButtonMap[0].lastButtonState2 = currentButtonState2;
+  }
+
+  // ========== SERVO 2 - LOGIKA DENGAN AUTO TRIGGER SERVO 1 ==========
+  if (servoButtonMap[1]. buttonType1 != 0) {
+    bool currentButtonState1 = false;
+
+    if (servoButtonMap[1].buttonType1 == 7) {
+      currentButtonState1 = (Ps3.data.analog.button.l2 > 250);
+    } else if (servoButtonMap[1].buttonType1 == 8) {
+      currentButtonState1 = (Ps3.data.analog.button.r2 > 250);
+    } else {
+      currentButtonState1 = getButtonState(servoButtonMap[1].buttonType1);
+    }
+
+    if (currentButtonState1 && !servoButtonMap[1].lastButtonState1) {
+      if (now - servoButtonMap[1].lastToggleTime1 >= SERVO_DEBOUNCE) {
+        bool wasOpen = servoButtonMap[1].state1;
+        servoButtonMap[1].state1 = ! servoButtonMap[1].state1;
+
+        if (servoButtonMap[1].state1) {
+          setServoAngle(1, servoOpen[1]);
+          if (! wasOpen) {
+            setServoAngle(0, servoOpen2[0]);
+            servoButtonMap[0].state2 = false;
+            servoButtonMap[0].state1 = false;
+          }
+        } else {
+          setServoAngle(1, servoClose[1]);
+          if (wasOpen) {
+            setServoAngle(0, servoClose[0]);
+            servoButtonMap[0].state1 = false;
+            servoButtonMap[0].state2 = false;
+          }
+        }
+        servoButtonMap[1].lastToggleTime1 = now;
+        servoButtonMap[1].state2 = false;
+      }
+    }
+    servoButtonMap[1].lastButtonState1 = currentButtonState1;
+  }
+
+  if (servoButtonMap[1].buttonType2 != 0) {
+    bool currentButtonState2 = false;
+
+    if (servoButtonMap[1].buttonType2 == 7) {
+      currentButtonState2 = (Ps3.data.analog.button.l2 > 250);
+    } else if (servoButtonMap[1].buttonType2 == 8) {
+      currentButtonState2 = (Ps3.data.analog.button.r2 > 250);
+    } else {
+      currentButtonState2 = getButtonState(servoButtonMap[1].buttonType2);
+    }
+
+    if (currentButtonState2 && ! servoButtonMap[1].lastButtonState2) {
+      if (now - servoButtonMap[1].lastToggleTime2 >= SERVO_DEBOUNCE) {
+        bool wasOpen = servoButtonMap[1].state2;
+        servoButtonMap[1].state2 = !servoButtonMap[1].state2;
+
+        if (servoButtonMap[1]. state2) {
+          setServoAngle(1, servoOpen2[1]);
+          if (!wasOpen) {
+            setServoAngle(0, servoOpen2[0]);
+            servoButtonMap[0].state2 = false;
+            servoButtonMap[0].state1 = false;
+          }
+        } else {
+          setServoAngle(1, servoClose[1]);
+          if (wasOpen) {
+            setServoAngle(0, servoClose[0]);
+            servoButtonMap[0].state1 = false;
+            servoButtonMap[0].state2 = false;
+          }
+        }
+        servoButtonMap[1].lastToggleTime2 = now;
+        servoButtonMap[1].state1 = false;
+      }
+    }
+    servoButtonMap[1].lastButtonState2 = currentButtonState2;
+  }
+}
+
+void onConnect() {
+  Serial.println("Ps3 Controller Connected!");
+  isConnected = true;
+  if (oledMode == OLED_INFO) {
+    drawInfo();
+  }
+}
+
+void onDisconnect() {
+  Serial.println("Ps3 Controller Disconnected!");
+  isConnected = false;
+  stopMotor();
+  kontrolMotorWithEncoder(0);
+  positionControlActive = false;
+}
+
+void processGamepad() {
+  if (!Ps3.isConnected()) return;
+
+
+  lx = Ps3.data.analog.stick.lx;
+  ly = Ps3.data.analog.stick.ly;
+  rx = Ps3.data.analog.stick.rx;
+  l2Value = Ps3.data.analog.button.l2;
+  r2Value = Ps3.data.analog.button.r2;
+
+  // Scale joystick untuk motor 1-4
+  ly = (ly * 250) / 128;
+  lx = (lx * 250) / 128;
+  rx = (rx * 250) / 128;
+
+  ly = constrain(ly, -250, 250);
+  lx = constrain(lx, -250, 250);
+  rx = constrain(rx, -250, 250);
+
+
+  Serial.printf("ly:%d lx:%d rx:%d\n",ly,lx,rx);
+
+  if (abs(lx) < 30) lx = 0;
+  if (abs(ly) < 30) ly = 0;
+  if (abs(rx) < 30) rx = 0;
+
+  const int THRESHOLD = 150;
+  if (abs(ly) > THRESHOLD && abs(lx) < THRESHOLD) {
+    lx = 0;
+  } else if (abs(lx) > THRESHOLD && abs(ly) < THRESHOLD) {
+    ly = 0;
+  } else if (abs(ly) < 20 && abs(lx) < 20) {
+    ly = 0;
+    lx = 0;
+  }
+
+  // KONTROL MOTOR 5 (L2/R2) dengan Priority System
+  if (oledMode == OLED_INFO || oledMode == OLED_INFO_PWM || oledMode == OLED_MENU_POSITION_CONTROL) {
+
+    int l2Mapped = map(l2Value, 0, 255, 0, 1023);
+    int r2Mapped = map(r2Value, 0, 255, 0, 1023);
+
+    if (l2Mapped < 100) l2Mapped = 0;
+    if (r2Mapped < 100) r2Mapped = 0;
+
+    if (positionControlActive) {
+      // Priority 1: Position control aktif - JANGAN SENTUH MOTOR!
+      Serial.println("🎯 Position control active - blocking manual input");
+
+    } else if (manualPositionMode && (l2Mapped > 100 || r2Mapped > 100)) {
+      // Priority 2: Manual control saat setting target
+      Serial.printf("🎮 Manual control:  L2=%d, R2=%d\n", l2Mapped, r2Mapped);
+      if (l2Mapped > 100) {
+        kontrolMotorWithEncoder(l2Mapped);
+      } else if (r2Mapped > 100) {
+        kontrolMotorWithEncoder(-r2Mapped);
+      }
+
+    } else if (!manualPositionMode && (l2Mapped > 100 || r2Mapped > 100)) {
+      // Priority 3: Manual control normal
+      Serial.printf("🎮 Normal manual:  L2=%d, R2=%d\n", l2Mapped, r2Mapped);
+      if (l2Mapped > 100) {
+        kontrolMotorWithEncoder(l2Mapped);
+      } else if (r2Mapped > 100) {
+        kontrolMotorWithEncoder(-r2Mapped);
+      }
+
+    } else {
+      // Priority 4: Stop motor (tidak ada yang aktif)
+      if (!manualPositionMode) {
+        kontrolMotorWithEncoder(0);
+      }
+    }
+
+  } else {
+    // Di menu setting - stop semua motor
+    kontrolMotorWithEncoder(0);
+  }
+
+  // Kinematik untuk motor 1-4
+  if (oledMode == OLED_INFO || oledMode == OLED_INFO_PWM) {
+    kinematik(-lx, -ly, rx);
+  } else {
+    stopMotor();
+  }
+
+  if (Ps3.data.button.ps && !lastPs) {
+    display.clearDisplay();
+    display.drawBitmap(44, 10, _restart_, 41, 44, 1);
+    display.display();
+    delay(500);
+    ESP.restart();
+  }
+  lastPs = Ps3.data.button.ps;
+
+}
+
+void kinematik(int x, int y, int th) {
+  m1 = lambda * (cos(d2r(45)) * x + sin(d2r(45)) * y + -LengthAlpha * th);
+  m2 = lambda * (cos(d2r(-45)) * x + sin(d2r(-45)) * y + -LengthAlpha * th);
+  m3 = lambda * (cos(d2r(-135)) * x + sin(d2r(-135)) * y + -LengthAlpha * th);
+  m4 = lambda * (cos(d2r(135)) * x + sin(d2r(135)) * y + -LengthAlpha * th);
+
+  m1 = constrain(m1, -1023, 1023);
+  m2 = constrain(m2, -1023, 1023);
+  m3 = constrain(m3, -1023, 1023);
+  m4 = constrain(m4, -1023, 1023);
+
+  int pwm[4] = { m1, m2, m3, m4 };
+  setPwm(pwm);
+}
+
+// ============ DRAW FUNCTIONS ============
+
+void drawInfo() {
+  display.clearDisplay();
+  if (isConnected) {
+    display.drawBitmap(112, 5, image_GameMode_bits, 11, 8, 1);
+  } else {
+    display.drawBitmap(110, 2, image_Layer_5_bits, 14, 15, 1);
+  }
+  display.drawBitmap(69, 3, image_Layer_34_bits, 55, 61, 1);
+  display.drawBitmap(3, 12, image_Layer_7_bits, 65, 41, 1);
+
+  long currentPos = getCurrentPosition();
+  display.setTextSize(1);
+  display.setTextColor(WHITE);
+  display.setCursor(3, 55);
+  display.printf("P:%ld M%d", currentPos, currentPositionMode + 1);
+
+  if (positionControlActive) {
+    display.setCursor(3, 2);
+    display.printf("SetPoint-> %ld", targetPosition);
+  }
+
+  display.display();
+}
+
+void drawPwmMotor() {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(WHITE);
+
+  display.setCursor(7, 6);
+  display.print("MOTOR 1:");
+  display.setCursor(7, 20);
+  display.print("MOTOR 2:");
+  display.setCursor(7, 34);
+  display.print("MOTOR 3:");
+  display.setCursor(7, 48);
+  display.print("MOTOR 4:");
+
+  display.setCursor(56, 6);
+  display.print(m1);
+  display.setCursor(56, 20);
+  display.print(m2);
+  display.setCursor(56, 34);
+  display.print(m3);
+  display.setCursor(56, 48);
+  display.print(m4);
+
+  long currentPos = getCurrentPosition();
+  display.setCursor(80, 6);
+  display.printf("P:%ld", currentPos);
+  display.setCursor(80, 20);
+  display.printf("M%d", currentPositionMode + 1);
+
+  display.display();
+}
+
+void updateDisplayRealTime() {
+  static unsigned long lastDisplayUpdate = 0;
+
+  if (millis() - lastDisplayUpdate >= 100) {
+    if (oledMode == OLED_INFO) {
+      drawInfo();
+    } else if (oledMode == OLED_INFO_PWM) {
+      drawPwmMotor();
+    }
+    lastDisplayUpdate = millis();
+  }
+}
+
+void drawSettingServoMenu() {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(WHITE);
+
+  if (servoMenuState == MENU_SERVO_LIST) {
+    display.setCursor(0, 0);
+    display.println("Setting Servo:");
+    
+    for (int i = 0; i < 2; i++) {
+      char buf[16];
+      sprintf(buf, "Servo %d", i + 1);
+      
+      if (selectedSetting == i) {
+        drawInverseText(2, 18 + i * 12, buf);
+      } else {
+        display.setCursor(2, 18 + i * 12);
+        display.print(buf);
+      }
+    }
+    
+  } else if (servoMenuState == MENU_SERVO_OCC) {
+    char buf[24];
+    sprintf(buf, "Servo %d Setting:", editServoIndex + 1);
+    display.setCursor(0, 0);
+    display.println(buf);
+
+    display.setTextSize(1);
+    
+    // Open
+    char openText[16];
+    sprintf(openText, "Open: %d", servoOpen[editServoIndex]);
+    if (editOCCSelected == 0) {
+      drawInverseText(5, 16, openText);
+    } else {
+      display.setCursor(5, 16);
+      display.print(openText);
+    }
+
+    // Open2
+    char open2Text[16];
+    sprintf(open2Text, "Open2: %d", servoOpen2[editServoIndex]);
+    if (editOCCSelected == 1) {
+      drawInverseText(5, 30, open2Text);
+    } else {
+      display.setCursor(5, 30);
+      display.print(open2Text);
+    }
+
+    // Close
+    char closeText[16];
+    sprintf(closeText, "Close: %d", servoClose[editServoIndex]);
+    if (editOCCSelected == 2) {
+      drawInverseText(5, 44, closeText);
+    } else {
+      display.setCursor(5, 44);
+      display.print(closeText);
+    }
+  }
+
+  display.display();
+}
+
+void drawSettingLambdaLengthAlphaMenu() {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(WHITE);
+  display.setCursor(0, 0);
+  display.println("Setting Parameters:");
+
+  // Lambda
+  char lambdaText[24];
+  sprintf(lambdaText, "Lambda: %. 2f", lambda);
+  if (lambdaMenuSelected == 0) {
+    drawInverseText(10, 20, lambdaText);
+  } else {
+    display.setCursor(10, 20);
+    display.print(lambdaText);
+  }
+
+  // Rotasi (LengthAlpha)
+  char rotasiText[24];
+  sprintf(rotasiText, "Rotasi: %.2f", LengthAlpha);
+  if (lambdaMenuSelected == 1) {
+    drawInverseText(10, 44, rotasiText);
+  } else {
+    display.setCursor(10, 44);
+    display.print(rotasiText);
+  }
+
+  display.display();
+}
+
+void drawButtonMappingMenu() {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(WHITE);
+  display.setCursor(0, 0);
+  display.println("Button Mapping:");
+
+  if (waitingForButtonPress) {
+    display.drawBitmap(10, 16, _PRESSBUTTON, 111, 32, 1);
+  } else {
+    int servoIdx = selectedServoForMapping;
+
+    char servoTitle[16];
+    sprintf(servoTitle, "Servo %d:", servoIdx + 1);
+    drawInverseText(2, 18, servoTitle);
+
+    // Button 1
+    String btn1Name = getButtonName(servoButtonMap[servoIdx]. buttonType1);
+    char btn1Text[32];
+    if (servoButtonMap[servoIdx].buttonType1 != 0) {
+      sprintf(btn1Text, "Btn1: %s %s", btn1Name.c_str(), 
+              servoButtonMap[servoIdx]. state1 ? "[O]" : "[C]");
+    } else {
+      sprintf(btn1Text, "Btn1: %s", btn1Name.c_str());
+    }
+    
+    if (selectedButtonForMapping == 0) {
+      drawInverseText(10, 30, btn1Text);
+    } else {
+      display.setCursor(10, 30);
+      display.print(btn1Text);
+    }
+
+    // Button 2
+    String btn2Name = getButtonName(servoButtonMap[servoIdx]. buttonType2);
+    char btn2Text[32];
+    if (servoButtonMap[servoIdx].buttonType2 != 0) {
+      sprintf(btn2Text, "Btn2: %s %s", btn2Name.c_str(),
+              servoButtonMap[servoIdx].state2 ? "[O2]" : "[C]");
+    } else {
+      sprintf(btn2Text, "Btn2: %s", btn2Name.c_str());
+    }
+    
+    if (selectedButtonForMapping == 1) {
+      drawInverseText(10, 42, btn2Text);
+    } else {
+      display.setCursor(10, 42);
+      display.print(btn2Text);
+    }
+  }
+
+  display.display();
+}
+
+void handleSettingServoMenuNavigation() {
+  static unsigned long lastInput = 0;
+  static unsigned long lastRepeat = 0;
+  unsigned long now = millis();
+
+  if (servoMenuState == MENU_SERVO_LIST) {
+    bool upPressed = Ps3.data.button.up && !lastUp;
+    bool downPressed = Ps3.data.button.down && !lastDown;
+    bool crossPressed = Ps3.data.button.cross && !lastCross;
+    bool circlePressed = Ps3.data.button.circle && !lastCircle;
+
+    lastUp = Ps3.data.button.up;
+    lastDown = Ps3.data.button.down;
+    lastCross = Ps3.data.button.cross;
+    lastCircle = Ps3.data.button.circle;
+
+    if (upPressed && (now - lastInput >= BUTTON_DEBOUNCE)) {
+      selectedSetting = (selectedSetting - 1 + 2) % 2;
+      drawSettingServoMenu();
+      lastInput = now;
+    } else if (downPressed && (now - lastInput >= BUTTON_DEBOUNCE)) {
+      selectedSetting = (selectedSetting + 1) % 2;
+      drawSettingServoMenu();
+      lastInput = now;
+    } else if (crossPressed && (now - lastInput >= BUTTON_DEBOUNCE)) {
+      editServoIndex = selectedSetting;
+      editOCCSelected = 0;
+      servoMenuState = MENU_SERVO_OCC;
+      drawSettingServoMenu();
+      lastInput = now;
+    } else if (circlePressed && (now - lastInput >= BUTTON_DEBOUNCE)) {
+      oledMode = OLED_INFO;
+      drawInfo();
+      lastInput = now;
+    }
+  } else if (servoMenuState == MENU_SERVO_OCC) {
+    bool upPressed = Ps3.data.button.up && !lastUp;
+    bool downPressed = Ps3.data.button.down && !lastDown;
+    bool crossPressed = Ps3.data.button.cross && !lastCross;
+    bool circlePressed = Ps3.data.button.circle && !lastCircle;
+
+    lastUp = Ps3.data.button.up;
+    lastDown = Ps3.data.button.down;
+    lastCross = Ps3.data.button.cross;
+    lastCircle = Ps3.data.button.circle;
+
+    if (upPressed && (now - lastInput >= BUTTON_DEBOUNCE)) {
+      editOCCSelected = (editOCCSelected - 1 + 3) % 3;
+      drawSettingServoMenu();
+      lastInput = now;
+    } else if (downPressed && (now - lastInput >= BUTTON_DEBOUNCE)) {
+      editOCCSelected = (editOCCSelected + 1) % 3;
+      drawSettingServoMenu();
+      lastInput = now;
+    } else if (crossPressed && (now - lastInput >= BUTTON_DEBOUNCE)) {
+      EEPROM.put(ADDR_SERVO_OPEN + editServoIndex * sizeof(int), servoOpen[editServoIndex]);
+      EEPROM.put(ADDR_SERVO_OPEN + editServoIndex * sizeof(int), servoOpen[editServoIndex]);
+      EEPROM.put(ADDR_SERVO_OPEN2 + editServoIndex * sizeof(int), servoOpen2[editServoIndex]);
+      EEPROM.put(ADDR_SERVO_CLOSE + editServoIndex * sizeof(int), servoClose[editServoIndex]);
+      EEPROM.commit();
+
+      display.clearDisplay();
+      display.drawBitmap(48, 8, _saved, 32, 49, 1);
+      display.display();
+      delay(500);
+
+      servoMenuState = MENU_SERVO_LIST;
+      drawSettingServoMenu();
+      lastInput = now;
+    } else if (circlePressed && (now - lastInput >= BUTTON_DEBOUNCE)) {
+      servoMenuState = MENU_SERVO_LIST;
+      drawSettingServoMenu();
+      lastInput = now;
+    }
+
+    if (Ps3.data.button.left && (now - lastRepeat >= AUTO_REPEAT_DELAY)) {
+      if (editOCCSelected == 0) {
+        servoOpen[editServoIndex]--;
+        if (servoOpen[editServoIndex] < 0) servoOpen[editServoIndex] = 0;
+        setServoAngle(editServoIndex, servoOpen[editServoIndex]);
+      } else if (editOCCSelected == 1) {
+        servoOpen2[editServoIndex]--;
+        if (servoOpen2[editServoIndex] < 0) servoOpen2[editServoIndex] = 0;
+        setServoAngle(editServoIndex, servoOpen2[editServoIndex]);
+      } else {
+        servoClose[editServoIndex]--;
+        if (servoClose[editServoIndex] < 0) servoClose[editServoIndex] = 0;
+        setServoAngle(editServoIndex, servoClose[editServoIndex]);
+      }
+      drawSettingServoMenu();
+      lastRepeat = now;
+    } else if (Ps3.data.button.right && (now - lastRepeat >= AUTO_REPEAT_DELAY)) {
+      if (editOCCSelected == 0) {
+        servoOpen[editServoIndex]++;
+        if (servoOpen[editServoIndex] > 180) servoOpen[editServoIndex] = 180;
+        setServoAngle(editServoIndex, servoOpen[editServoIndex]);
+      } else if (editOCCSelected == 1) {
+        servoOpen2[editServoIndex]++;
+        if (servoOpen2[editServoIndex] > 180) servoOpen2[editServoIndex] = 180;
+        setServoAngle(editServoIndex, servoOpen2[editServoIndex]);
+      } else {
+        servoClose[editServoIndex]++;
+        if (servoClose[editServoIndex] > 180) servoClose[editServoIndex] = 180;
+        setServoAngle(editServoIndex, servoClose[editServoIndex]);
+      }
+      drawSettingServoMenu();
+      lastRepeat = now;
+    }
+  }
+}
+
+void handleSettingLambdaLengthAlphaMenuNavigation() {
+  static unsigned long lastInput = 0;
+  static unsigned long lastRepeat = 0;
+  unsigned long now = millis();
+
+  bool upPressed = Ps3.data.button.up && !lastUp;
+  bool downPressed = Ps3.data.button.down && !lastDown;
+  bool crossPressed = Ps3.data.button.cross && !lastCross;
+  bool circlePressed = Ps3.data.button.circle && !lastCircle;
+
+  lastUp = Ps3.data.button.up;
+  lastDown = Ps3.data.button.down;
+  lastCross = Ps3.data.button.cross;
+  lastCircle = Ps3.data.button.circle;
+
+  if ((upPressed || downPressed) && (now - lastInput >= BUTTON_DEBOUNCE)) {
+    lambdaMenuSelected = 1 - lambdaMenuSelected;
+    drawSettingLambdaLengthAlphaMenu();
+    lastInput = now;
+  } else if (crossPressed && (now - lastInput >= BUTTON_DEBOUNCE)) {
+    EEPROM.put(ADDR_LAMBDA, lambda);
+    EEPROM.put(ADDR_LENGTH_ALPHA, LengthAlpha);
+    EEPROM.commit();
+
+    display.clearDisplay();
+    display.drawBitmap(48, 8, _saved, 32, 49, 1);
+    display.display();
+    delay(500);
+
+    oledMode = OLED_INFO;
+    drawInfo();
+    lastInput = now;
+  } else if (circlePressed && (now - lastInput >= BUTTON_DEBOUNCE)) {
+    oledMode = OLED_INFO;
+    drawInfo();
+    lastInput = now;
+  }
+
+  if (Ps3.data.button.left && (now - lastRepeat >= AUTO_REPEAT_DELAY)) {
+    if (lambdaMenuSelected == 0) {
+      lambda -= stepLambda;
+      if (lambda < minLambda) lambda = minLambda;
+      lambda = ((int)(lambda * 100 + 0.5f)) / 100.0f;
+    } else {
+      LengthAlpha -= stepLengthAlpha;
+      if (LengthAlpha < minLengthAlpha) LengthAlpha = minLengthAlpha;
+      LengthAlpha = ((int)(LengthAlpha * 100 + 0.5f)) / 100.0f;
+    }
+    drawSettingLambdaLengthAlphaMenu();
+    lastRepeat = now;
+  } else if (Ps3.data.button.right && (now - lastRepeat >= AUTO_REPEAT_DELAY)) {
+    if (lambdaMenuSelected == 0) {
+      lambda += stepLambda;
+      if (lambda > maxLambda) lambda = maxLambda;
+      lambda = ((int)(lambda * 100 + 0.5f)) / 100.0f;
+    } else {
+      LengthAlpha += stepLengthAlpha;
+      if (LengthAlpha > maxLengthAlpha) LengthAlpha = maxLengthAlpha;
+      LengthAlpha = ((int)(LengthAlpha * 100 + 0.5f)) / 100.0f;
+    }
+    drawSettingLambdaLengthAlphaMenu();
+    lastRepeat = now;
+  }
+}
+
+void handleButtonMappingMenuNavigation() {
+  static unsigned long lastInput = 0;
+  unsigned long now = millis();
+
+  if (waitingForButtonPress) {
+    uint8_t detectedButton = 0;
+
+    if (Ps3.data.button.l1 && !lastL1) detectedButton = 5;
+    else if (Ps3.data.button.r1 && !lastR1) detectedButton = 6;
+    else if (Ps3.data.button.l2 && !lastL2) detectedButton = 7;
+    else if (Ps3.data.button.r2 && !lastR2) detectedButton = 8;
+    else if (Ps3.data.button.cross && !lastCross) detectedButton = 1;
+    else if (Ps3.data.button.circle && !lastCircle) detectedButton = 2;
+    else if (Ps3.data.button.square && !lastSquare) detectedButton = 3;
+    else if (Ps3.data.button.triangle && !lastTriangle) detectedButton = 4;
+    else if (Ps3.data.button.up && !lastUp) detectedButton = 9;
+    else if (Ps3.data.button.down && !lastDown) detectedButton = 10;
+    else if (Ps3.data.button.left && !lastLeft) detectedButton = 11;
+    else if (Ps3.data.button.right && !lastRight) detectedButton = 12;
+    else if (Ps3.data.button.r3 && !lastL3) detectedButton = 13;
+
+    lastL1 = Ps3.data.button.l1;
+    lastR1 = Ps3.data.button.r1;
+    lastL2 = Ps3.data.button.l2;
+    lastR2 = Ps3.data.button.r2;
+    lastCross = Ps3.data.button.cross;
+    lastCircle = Ps3.data.button.circle;
+    lastSquare = Ps3.data.button.square;
+    lastTriangle = Ps3.data.button.triangle;
+    lastUp = Ps3.data.button.up;
+    lastDown = Ps3.data.button.down;
+    lastLeft = Ps3.data.button.left;
+    lastRight = Ps3.data.button.right;
+    lastL3 = Ps3.data.button.r3;
+
+    if (detectedButton > 0) {
+      bool alreadyAssigned = isButtonAlreadyAssigned(detectedButton);
+
+      if (alreadyAssigned) {
+        display.clearDisplay();
+        display.drawBitmap(20, 6, _assigned, 89, 52, 1);
+        display.display();
+        delay(800);
+        Serial.printf("⚠️ Button %s already assigned elsewhere!\n", getButtonName(detectedButton).c_str());
+      } else {
+        if (selectedButtonForMapping == 0) {
+          servoButtonMap[selectedServoForMapping].buttonType1 = detectedButton;
+          servoButtonMap[selectedServoForMapping].state1 = false;
+          servoButtonMap[selectedServoForMapping].lastButtonState1 = false;
+          servoButtonMap[selectedServoForMapping].lastToggleTime1 = 0;
+        } else {
+          servoButtonMap[selectedServoForMapping].buttonType2 = detectedButton;
+          servoButtonMap[selectedServoForMapping].state2 = false;
+          servoButtonMap[selectedServoForMapping].lastButtonState2 = false;
+          servoButtonMap[selectedServoForMapping].lastToggleTime2 = 0;
+        }
+
+        display.clearDisplay();
+        display.drawBitmap(46, -2, _SUCCESS, 36, 48, 1);
+        display.setTextSize(1);
+        display.setCursor(50, 46);
+        display.print(getButtonName(detectedButton));
+        display.display();
+        delay(500);
+      }
+
+      waitingForButtonPress = false;
+      drawButtonMappingMenu();
+      delay(300);
+    }
+  } else {
+    static bool lastL1Nav = false;
+    static bool lastR1Nav = false;
+    bool l1Pressed = Ps3.data.button.l1 && !lastL1Nav;
+    bool r1Pressed = Ps3.data.button.r1 && !lastR1Nav;
+    lastL1Nav = Ps3.data.button.l1;
+    lastR1Nav = Ps3.data.button.r1;
+
+    bool upPressed = Ps3.data.button.up && !lastUp;
+    bool downPressed = Ps3.data.button.down && !lastDown;
+    bool crossPressed = Ps3.data.button.cross && !lastCross;
+    bool trianglePressed = Ps3.data.button.triangle && !lastTriangle;
+    bool circlePressed = Ps3.data.button.circle && !lastCircle;
+
+    lastUp = Ps3.data.button.up;
+    lastDown = Ps3.data.button.down;
+    lastCross = Ps3.data.button.cross;
+    lastTriangle = Ps3.data.button.triangle;
+    lastCircle = Ps3.data.button.circle;
+
+    if (now - lastInput < BUTTON_DEBOUNCE) return;
+
+    if (r1Pressed) {
+      selectedServoForMapping = (selectedServoForMapping - 1 + 2) % 2;
+      drawButtonMappingMenu();
+      lastInput = now;
+    } else if (l1Pressed) {
+      selectedServoForMapping = (selectedServoForMapping + 1) % 2;
+      drawButtonMappingMenu();
+      lastInput = now;
+    } else if (upPressed) {
+      selectedButtonForMapping = (selectedButtonForMapping - 1 + 2) % 2;
+      drawButtonMappingMenu();
+      lastInput = now;
+    } else if (downPressed) {
+      selectedButtonForMapping = (selectedButtonForMapping + 1) % 2;
+      drawButtonMappingMenu();
+      lastInput = now;
+    } else if (crossPressed) {
+      waitingForButtonPress = true;
+      drawButtonMappingMenu();
+      lastInput = now;
+      delay(300);
+    } else if (trianglePressed) {
+      if (selectedButtonForMapping == 0) {
+        servoButtonMap[selectedServoForMapping].buttonType1 = 0;
+        servoButtonMap[selectedServoForMapping].state1 = false;
+        servoButtonMap[selectedServoForMapping].lastButtonState1 = false;
+        servoButtonMap[selectedServoForMapping].lastToggleTime1 = 0;
+      } else {
+        servoButtonMap[selectedServoForMapping].buttonType2 = 0;
+        servoButtonMap[selectedServoForMapping].state2 = false;
+        servoButtonMap[selectedServoForMapping].lastButtonState2 = false;
+        servoButtonMap[selectedServoForMapping].lastToggleTime2 = 0;
+      }
+
+      display.clearDisplay();
+      display.drawBitmap(23, 9, _cleared, 83, 47, 1);
+      display.display();
+      delay(800);
+
+      drawButtonMappingMenu();
+      lastInput = now;
+    } else if (circlePressed) {
+      for (int i = 0; i < 2; i++) {
+        EEPROM.put(ADDR_BUTTON_MAPPING + i * sizeof(ServoButtonMapping), servoButtonMap[i]);
+      }
+      EEPROM.commit();
+
+      display.clearDisplay();
+      display.drawBitmap(48, 8, _saved, 32, 49, 1);
+      display.display();
+      delay(500);
+
+      oledMode = OLED_INFO;
+      drawInfo();
+      lastInput = now;
+    }
+  }
+}
+
+void handlePositionModeSelection() {
+  if (!Ps3.isConnected()) return;
+
+  if (oledMode != OLED_INFO && oledMode != OLED_INFO_PWM) {
+    return;
+  }
+
+  unsigned long now = millis();
+  static bool lastL3 = false;
+
+  if (Ps3.data.button.up && !lastUp) {
+    if (now - lastModeChange >= 300) {
+      currentPositionMode = 0;
+      showModeNotification(1);
+      lastModeChange = now;
+    }
+  }
+  lastUp = Ps3.data.button.up;
+
+  if (Ps3.data.button.left && !lastLeft) {
+    if (now - lastModeChange >= 300) {
+      currentPositionMode = 1;
+      showModeNotification(2);
+      lastModeChange = now;
+    }
+  }
+  lastLeft = Ps3.data.button.left;
+
+  if (Ps3.data.button.right && !lastRight) {
+    if (now - lastModeChange >= 300) {
+      currentPositionMode = 2;
+      showModeNotification(3);
+      lastModeChange = now;
+    }
+  }
+  lastRight = Ps3.data.button.right;
+
+  if (Ps3.data.button.down && !lastDown) {
+    if (now - lastModeChange >= 300) {
+      currentPositionMode = 3;
+      showModeNotification(4);
+      lastModeChange = now;
+    }
+  }
+  lastDown = Ps3.data.button.down;
+
+  // Mode 5 dengan L3 button
+  if (Ps3.data.button.r3 && !lastL3) {
+    if (now - lastModeChange >= 300) {
+      currentPositionMode = 4;
+      showModeNotification(5);
+      lastModeChange = now;
+    }
+  }
+  lastL3 = Ps3.data.button.r3;
+}
+
+void showModeNotification(int mode) {
+  Serial.printf("🔄 Switched to Position Mode %d\n", mode);
+
+  display.clearDisplay();
+  display.setTextSize(2);
+  display.setTextColor(WHITE);
+  display.setCursor(29, 10);
+  display.printf("MODE %d", mode);
+  display.setTextSize(1);
+  display.setCursor(41, 39);
+  display.print("SELECTED");
+
+  display.display();
+  delay(500);
+
+  if (oledMode == OLED_INFO) drawInfo();
+  else if (oledMode == OLED_INFO_PWM) drawPwmMotor();
+}
+
+
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+
+
+  Serial.println("\n\n=== EEPROS PS3 ROBOT ===");
+  Serial.println("Starting system...");
+
+  EEPROM.begin(512);
+  Serial.println("EEPROM initialized");
+
+  if (!display.begin(SCREEN_ADDRESS, true)) {
+    Serial.println(F("SH1106 allocation failed"));
+  } else {
+    Serial.println("Display initialized");
+  }
+
+  display.clearDisplay();
+  display.drawBitmap(46, 4, _eepros, 36, 42, 1);
+  display.setTextSize(1);
+  display.setTextColor(WHITE);
+  display.setCursor(47, 52);
+  display.print("EEPROS");
+  display.display();
+  setupMotor();
+
+  servoSetup();
+  setupEncoder();
+
+  // Load position control data untuk 5 mode
+  Serial.println("\n=== Loading 5-Mode Position Control ===");
+  for (int mode = 0; mode < 5; mode++) {
+    for (int i = 0; i < 3; i++) {
+      int targetAddr = ADDR_POSITION_TARGETS_MODE1 + (mode * 12) + (i * sizeof(long));
+      int buttonAddr = ADDR_POSITION_BUTTONS_MODE1 + (mode * 3) + i;
+
+      EEPROM.get(targetAddr, positionTargets[mode][i]);
+      EEPROM.get(buttonAddr, positionButtons[mode][i]);
+
+      if (positionButtons[mode][i] > 13) positionButtons[mode][i] = 0;
+
+      positionButtonStates[mode][i] = false;
+      positionLastTrigger[mode][i] = 0;
+
+      Serial.printf("Mode %d Target %d: %ld, Button:  %s\n",
+                    mode + 1, i + 1, positionTargets[mode][i],
+                    getButtonName(positionButtons[mode][i]).c_str());
+    }
+  }
+  Serial.println("5-Mode Position Control loaded successfully!");
+
+  loadPositionData();
+
+  // Load servo settings 
+  Serial.println("\n=== Loading Servo Settings (2 servos) ===");
+  for (int i = 0; i < 2; i++) {
+    EEPROM.get(ADDR_SERVO_OPEN + i * sizeof(int), servoOpen[i]);
+    EEPROM.get(ADDR_SERVO_OPEN2 + i * sizeof(int), servoOpen2[i]);
+    EEPROM.get(ADDR_SERVO_CLOSE + i * sizeof(int), servoClose[i]);
+
+    if (servoOpen[i] < 0 || servoOpen[i] > 180) servoOpen[i] = 90;
+    if (servoOpen2[i] < 0 || servoOpen2[i] > 180) servoOpen2[i] = 45;
+    if (servoClose[i] < 0 || servoClose[i] > 180) servoClose[i] = 0;
+    
+    Serial.printf("Servo %d: Open=%d, Open2=%d, Close=%d\n", 
+                  i+1, servoOpen[i], servoOpen2[i], servoClose[i]);
+  }
+
+  EEPROM.get(ADDR_LAMBDA, lambda);
+  if (isnan(lambda) || lambda < minLambda || lambda > maxLambda) lambda = 1.0f;
+
+  EEPROM.get(ADDR_LENGTH_ALPHA, LengthAlpha);
+  if (isnan(LengthAlpha) || LengthAlpha < minLengthAlpha || LengthAlpha > maxLengthAlpha) LengthAlpha = 0.2f;
+
+  Serial.printf("Loaded - Lambda: %.2f, LengthAlpha: %.2f\n", lambda, LengthAlpha);
+
+  // Load button mapping
+  Serial.println("\n=== Button Mapping ===");
+  for (int i = 0; i < 2; i++) {
+    EEPROM.get(ADDR_BUTTON_MAPPING + i * sizeof(ServoButtonMapping), servoButtonMap[i]);
+
+    if (servoButtonMap[i].buttonType1 > 13) servoButtonMap[i].buttonType1 = 0;
+    if (servoButtonMap[i].buttonType2 > 13) servoButtonMap[i].buttonType2 = 0;
+
+    servoButtonMap[i].state1 = false;
+    servoButtonMap[i].state2 = false;
+    servoButtonMap[i].lastButtonState1 = false;
+    servoButtonMap[i].lastButtonState2 = false;
+    servoButtonMap[i].lastToggleTime1 = 0;
+    servoButtonMap[i].lastToggleTime2 = 0;
+
+    Serial.printf("Servo %d => Btn1: %s, Btn2: %s\n",
+                  i + 1,
+                  getButtonName(servoButtonMap[i].buttonType1).c_str(),
+                  getButtonName(servoButtonMap[i].buttonType2).c_str());
+  }
+
+  // Inisialisasi servo ke posisi close
+  for (int i = 0; i < 2; i++) {
+    setServoAngle(i, servoClose[i]);
+    servoButtonMap[i].state1 = false;
+    servoButtonMap[i].state2 = false;
+  }
+
+  // Setup PS3 Controller
+  Serial.println("Starting PS3 Controller Setup...");
+  Ps3.begin(PS3_ADDRESS);
+  Ps3.attach(processGamepad);
+  Ps3.attachOnConnect(onConnect);
+  Ps3.attachOnDisconnect(onDisconnect);
+
+  Serial.printf("Allowed PS3 Controller:  %s\n", PS3_ADDRESS);
+  Serial.println("Waiting for PS3 controller connection...");
+
+  delay(1500);
+  drawInfo();
+  Serial.println("Setup complete!");
+}
+
+// ============ LOOP ============
+
+void loop() {
+  yield();
+  static unsigned long lastServoCheck = 0;
+  if (millis() - lastServoCheck >= 20) {  // 5ms interval
+    if ((oledMode == OLED_INFO || oledMode == OLED_INFO_PWM) && Ps3.isConnected()) {
+      handleServoToggle();
+    }
+    lastServoCheck = millis();
+  }
+
+
+  // if (xSemaphoreTake(servoTimerSemaphore, 0) == pdTRUE) {
+  //   // ✅ TAMBAH: Debug semaphore trigger
+  //   static unsigned long lastSemaphore = 0;
+  //   if (millis() - lastSemaphore >= 1000) {
+  //     Serial.println("⏰ Timer semaphore triggered");
+  //     lastSemaphore = millis();
+  //   }
+
+  //   if ((oledMode == OLED_INFO || oledMode == OLED_INFO_PWM) && Ps3.isConnected()) {
+  //     handleServoToggle();
+  //   }
+  // }
+
+  // if (xSemaphoreTake(servoTimerSemaphore, 0) == pdTRUE) {
+  //   if ((oledMode == OLED_INFO || oledMode == OLED_INFO_PWM) && Ps3.isConnected()) {
+  //     handleServoToggle();
+  //   }
+  // }
+
+  updatePositionControl();
+  updateDisplayRealTime();
+
+  handlePositionControlTriggers();
+  handlePositionModeSelection();
+
+  static unsigned long lastDisplayUpdate = 0;
+  if ((oledMode == OLED_INFO || oledMode == OLED_INFO_PWM) && (millis() - lastDisplayUpdate >= 100)) {
+    if (oledMode == OLED_INFO) drawInfo();
+    else drawPwmMotor();
+    lastDisplayUpdate = millis();
+  }
+
+  static bool lastSelectForMenu = false;
+  static unsigned long lastMiscPress = 0;
+
+  if (Ps3.isConnected()) {
+    bool selectPressed = Ps3.data.button.select;
+
+    if (selectPressed && !lastSelectForMenu && (millis() - lastMiscPress > 300)) {
+      if (oledMode == OLED_INFO) {
+        oledMode = OLED_INFO_PWM;
+        drawPwmMotor();
+        Serial.println("Enter PWM INFO menu");
+      } else if (oledMode == OLED_INFO_PWM) {
+        oledMode = OLED_MENU_SETTING_SERVO;
+        servoMenuState = MENU_SERVO_LIST;
+        selectedSetting = 0;
+        drawSettingServoMenu();
+        Serial.println("Enter SERVO menu");
+      } else if (oledMode == OLED_MENU_SETTING_SERVO) {
+        oledMode = OLED_MENU_SETTING_LAMBDA_LENGTHALPHA;
+        lambdaMenuSelected = 0;
+        drawSettingLambdaLengthAlphaMenu();
+        Serial.println("Enter LAMBDA/LENGTHALPHA menu");
+      } else if (oledMode == OLED_MENU_SETTING_LAMBDA_LENGTHALPHA) {
+        oledMode = OLED_MENU_BUTTON_MAPPING;
+        selectedServoForMapping = 0;
+        selectedButtonForMapping = 0;
+        waitingForButtonPress = false;
+        drawButtonMappingMenu();
+        Serial.println("Enter BUTTON MAPPING menu");
+      } else if (oledMode == OLED_MENU_BUTTON_MAPPING) {
+        oledMode = OLED_MENU_POSITION_CONTROL;
+        positionMenuState = MENU_POSITION_MODE_SELECT;
+        selectedPositionMode = 0;
+        drawPositionTargetMenu();
+        Serial.println("Enter POSITION CONTROL - Mode Selection");
+      } else if (oledMode == OLED_MENU_POSITION_CONTROL) {
+        oledMode = OLED_INFO;
+        drawInfo();
+        Serial.println("Back to INFO");
+        delay(400);
+      }
+      lastMiscPress = millis();
+    }
+    lastSelectForMenu = selectPressed;
+
+    // Handle menu navigation
+    if (oledMode == OLED_MENU_SETTING_SERVO) {
+      handleSettingServoMenuNavigation();
+    } else if (oledMode == OLED_MENU_SETTING_LAMBDA_LENGTHALPHA) {
+      handleSettingLambdaLengthAlphaMenuNavigation();
+    } else if (oledMode == OLED_MENU_BUTTON_MAPPING) {
+      handleButtonMappingMenuNavigation();
+    } else if (oledMode == OLED_MENU_POSITION_CONTROL) {
+      handlePositionTargetMenuNavigation();
+    }
+  }
+}
+
+// ============ MOTOR FUNCTIONS ============
+
+void setupMotor() {
+  // int chmotor[]={CH_M1A,CH_M1B,CH_M2A,CH_M2B,CH_M3A,CH_M3B,CH_M4A,CH_M4B,CH_M5A,CH_M5B};
+  // for (int i = 0; i < 10; i++) {
+  //   ledcAttachChannel(pinMotor[i], FREQ_MOTOR, RESOLUTION_MOTOR,chmotor[i]);
+  // }
+
+  // Motor 1
+  ledcAttachChannel(M1A, FREQ_MOTOR, RESOLUTION_MOTOR, CH_M1A);
+  ledcAttachChannel(M1B, FREQ_MOTOR, RESOLUTION_MOTOR, CH_M1B);
+  
+  // Motor 2
+  ledcAttachChannel(M2A, FREQ_MOTOR, RESOLUTION_MOTOR, CH_M2A);
+  ledcAttachChannel(M2B, FREQ_MOTOR, RESOLUTION_MOTOR, CH_M2B);
+  
+  // Motor 3
+  ledcAttachChannel(M3A, FREQ_MOTOR, RESOLUTION_MOTOR, CH_M3A);
+  ledcAttachChannel(M3B, FREQ_MOTOR, RESOLUTION_MOTOR, CH_M3B);
+  
+  // Motor 4
+  ledcAttachChannel(M4A, FREQ_MOTOR, RESOLUTION_MOTOR, CH_M4A);
+  ledcAttachChannel(M4B, FREQ_MOTOR, RESOLUTION_MOTOR, CH_M4B);
+  
+  // Motor 5 (Encoder)
+  ledcAttachChannel(M5A, FREQ_MOTOR, RESOLUTION_MOTOR, CH_M5A);
+  ledcAttachChannel(M5B, FREQ_MOTOR, RESOLUTION_MOTOR, CH_M5B);
+
+}
+
+void stopMotor() {
+  for (int i = 0; i < 10; i++) {
+    ledcWrite(pinMotor[i], 0);
+  }
+}
+
+// void setPwm(int pwm[4]) {
+//   int chA[] = { M1A, M2A, M3A, M4A };
+//   int chB[] = { M1B, M2B, M3B, M4B };
+
+//   for (int i = 0; i < 4; i++) {
+//     if (pwm[i] > 0) {
+//       ledcWrite(chA[i], pwm[i]);
+//       ledcWrite(chB[i], 0);
+//     } else if (pwm[i] < 0) {
+//       ledcWrite(chA[i], 0);
+//       ledcWrite(chB[i], abs(pwm[i]));
+//     } else {
+//       ledcWrite(chA[i], 0);
+//       ledcWrite(chB[i], 0);
+//     }
+//   }
+// }
+
+void setPwm(int pwm[]) {
+  // Motor 1
+  if (pwm[0] > 0) {
+    ledcWrite(M1A, pwm[0]);
+    ledcWrite(M1B, 0);
+  } else {
+    ledcWrite(M1A, 0);
+    ledcWrite(M1B, abs(pwm[0]));
+  }
+  
+  // Motor 2
+  if (pwm[1] > 0) {
+    ledcWrite(M2A, pwm[1]);
+    ledcWrite(M2B, 0);
+  } else {
+    ledcWrite(M2A, 0);
+    ledcWrite(M2B, abs(pwm[1]));
+  }
+  
+  // Motor 3
+  if (pwm[2] > 0) {
+    ledcWrite(M3A, pwm[2]);
+    ledcWrite(M3B, 0);
+  } else {
+    ledcWrite(M3A, 0);
+    ledcWrite(M3B, abs(pwm[2]));
+  }
+  
+  // Motor 4
+  if (pwm[3] > 0) {
+    ledcWrite(M4A, pwm[3]);
+    ledcWrite(M4B, 0);
+  } else {
+    ledcWrite(M4A, 0);
+    ledcWrite(M4B, abs(pwm[3]));
+  }
+}
